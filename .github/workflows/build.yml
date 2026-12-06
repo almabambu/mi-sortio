@@ -1,0 +1,32 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Generar estructura Flutter y permisos Android
+        run: |
+          flutter create . --project-name mi_sortio --platforms android
+          sed -i 's/<application/<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"\/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"\/><uses-permission android:name="android.permission.READ_MEDIA_VIDEO"\/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"\/><uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"\/><application android:requestLegacyExternalStorage="true"/g' android/app/src/main/AndroidManifest.xml
+
+      - name: Instalar paquetes y compilar APK
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Subir APK listo
+        uses: actions/upload-artifact@v4
+        with:
+          name: mi-sortio-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
