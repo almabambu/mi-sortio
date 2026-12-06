@@ -1,10 +1,17 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:get_thumbnail_video/index.dart';
+import 'package:get_thumbnail_video/video_thumbnail.dart';
+import 'package:media_scanner/media_scanner.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
@@ -59,6 +66,73 @@ class SortioApp extends StatelessWidget {
       ),
       home: const SortioHomePage(),
     );
+  }
+}
+
+// ============================================================================
+// VIDEO THUMBNAIL CACHE (LRU + CONCURRENCY LIMITER)
+// ============================================================================
+class VideoThumbCache {
+  static const int _maxEntries = 260;
+  static const int _maxConcurrent = 3;
+
+  static final LinkedHashMap<String, Uint8List> _cache =
+      LinkedHashMap<String, Uint8List>();
+  static final Map<String, Future<Uint8List?>> _inFlight = {};
+  static int _activeJobs = 0;
+  static final Queue<Completer<void>> _waitQueue = Queue<Completer<void>>();
+
+  static Uint8List? getCached(String path) => _cache[path];
+
+  static Future<Uint8List?> load(String videoPath) {
+    final existing = _cache[videoPath];
+    if (existing != null) {
+      _cache.remove(videoPath);
+      _cache[videoPath] = existing;
+      return Future.value(existing);
+    }
+    return _inFlight.putIfAbsent(videoPath, () => _generate(videoPath));
+  }
+
+  static Future<Uint8List?> _generate(String videoPath) async {
+    if (_activeJobs >= _maxConcurrent) {
+      final gate = Completer<void>();
+      _waitQueue.add(gate);
+      await gate.future;
+    }
+    _activeJobs++;
+    try {
+      final Uint8List? bytes = await VideoThumbnail.thumbnailData(
+        video: videoPath,
+        imageFormat: ImageFormat.JPEG,
+        maxWidth: 260,
+        maxHeight: 260,
+        timeMs: 800,
+        quality: 70,
+      );
+      if (bytes != null && bytes.isNotEmpty) {
+        if (_cache.length >= _maxEntries) {
+          _cache.remove(_cache.keys.first);
+        }
+        _cache[videoPath] = bytes;
+      }
+      return bytes;
+    } catch (_) {
+      return null;
+    } finally {
+      _inFlight.remove(videoPath);
+      _activeJobs--;
+      if (_waitQueue.isNotEmpty) {
+        _waitQueue.removeFirst().complete();
+      }
+    }
+  }
+
+  static void renameKey(String oldPath, String newPath) {
+    final bytes = _cache.remove(oldPath);
+    if (bytes != null) {
+      _cache[newPath] = bytes;
+    }
   }
 }
 
@@ -129,8 +203,7 @@ class DateFilter {
       case DateFilterKind.last30Days:
         return date.isAfter(now.subtract(const Duration(days: 30)));
       case DateFilterKind.month:
-        final ym =
-            '${date.year}-${date.month.toString().padLeft(2, '0')}';
+        final ym = '${date.year}-${date.month.toString().padLeft(2, '0')}';
         return ym == yearMonth;
     }
   }
@@ -151,6 +224,8 @@ class MediaItem {
   final MediaType type;
   final DateTime modified;
   final int sizeBytes;
+  final int? durationSeconds;
+  final bool isOnSdCard;
 
   const MediaItem({
     required this.path,
@@ -160,6 +235,8 @@ class MediaItem {
     required this.type,
     required this.modified,
     required this.sizeBytes,
+    this.durationSeconds,
+    this.isOnSdCard = false,
   });
 
   MediaItem copyWith({
@@ -167,6 +244,8 @@ class MediaItem {
     String? name,
     String? albumPath,
     String? albumName,
+    int? durationSeconds,
+    bool? isOnSdCard,
   }) {
     return MediaItem(
       path: path ?? this.path,
@@ -176,6 +255,8 @@ class MediaItem {
       type: type,
       modified: modified,
       sizeBytes: sizeBytes,
+      durationSeconds: durationSeconds ?? this.durationSeconds,
+      isOnSdCard: isOnSdCard ?? this.isOnSdCard,
     );
   }
 }
@@ -184,33 +265,37 @@ class AlbumFolder {
   final String name;
   final String path;
   final int itemCount;
-  final String? thumbnailImagePath;
-  final bool hasOnlyVideos;
+  final String? thumbnailPath;
+  final MediaType? thumbnailType;
+  final bool isOnSdCard;
 
   const AlbumFolder({
     required this.name,
     required this.path,
     required this.itemCount,
-    required this.thumbnailImagePath,
-    required this.hasOnlyVideos,
+    required this.thumbnailPath,
+    required this.thumbnailType,
+    required this.isOnSdCard,
   });
 }
 
-class UndoRecord {
+class UndoEntry {
   final String currentFilePath;
   final String originalFilePath;
   final bool wasDeleted;
   final MediaType mediaType;
   final DateTime modified;
   final int sizeBytes;
+  final int? durationSeconds;
 
-  const UndoRecord({
+  const UndoEntry({
     required this.currentFilePath,
     required this.originalFilePath,
     required this.wasDeleted,
     required this.mediaType,
     required this.modified,
     required this.sizeBytes,
+    this.durationSeconds,
   });
 }
 
@@ -226,7 +311,7 @@ class SortioHomePage extends StatefulWidget {
 
 class _SortioHomePageState extends State<SortioHomePage>
     with WidgetsBindingObserver {
-  static const String _rootStoragePath = '/storage/emulated/0';
+  static const String _internalStorageRoot = '/storage/emulated/0';
 
   static const Set<String> _imageExts = {
     'jpg',
@@ -257,6 +342,7 @@ class _SortioHomePageState extends State<SortioHomePage>
     '.Trash',
     'lost+found',
     '.SortioTrash',
+    'System Volume Information',
   };
 
   static const String _prefHiddenKey = 'sortio_hidden_albums';
@@ -269,29 +355,31 @@ class _SortioHomePageState extends State<SortioHomePage>
   bool _isMoving = false;
   bool _isMuted = true;
   bool _isGridExpanded = false;
+  bool _isGridViewMode = false;
 
+  List<String> _sdCardRoots = [];
   List<MediaItem> _allMedia = [];
   List<AlbumFolder> _allAlbums = [];
-  final List<UndoRecord> _undoStack = [];
+  final List<List<UndoEntry>> _undoStack = [];
+  final Set<String> _gridSelectedPaths = {};
 
   Set<String> _hiddenAlbums = {};
   Set<String> _pinnedAlbums = {};
   Set<String> _customAlbums = {};
   SortOrder _sortOrder = SortOrder.newest;
 
-  String? _selectedAlbumPath;
+  /// null = todos los álbumes seleccionados ("All")
+  Set<String>? _selectedAlbumPaths;
   DateFilter _selectedDateFilter = const DateFilter.all();
   int _currentIndex = 0;
 
   String? _statusMessage;
   Timer? _statusTimer;
-  late final PageController _pageController;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _pageController = PageController(initialPage: 0);
     _initApp();
   }
 
@@ -299,7 +387,6 @@ class _SortioHomePageState extends State<SortioHomePage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _statusTimer?.cancel();
-    _pageController.dispose();
     super.dispose();
   }
 
@@ -370,14 +457,80 @@ class _SortioHomePageState extends State<SortioHomePage>
     }
   }
 
+  /// Escanea memoria interna (/storage/emulated/0) y tarjetas SD en /storage/
+  List<String> _discoverStorageRoots() {
+    final roots = <String>[];
+    if (Directory(_internalStorageRoot).existsSync()) {
+      roots.add(_internalStorageRoot);
+    }
+
+    final storageDir = Directory('/storage');
+    if (storageDir.existsSync()) {
+      try {
+        for (final entity in storageDir.listSync(followLinks: false)) {
+          if (entity is Directory) {
+            final name = _basename(entity.path);
+            if (name == 'emulated' || name == 'self' || name.startsWith('.')) {
+              continue;
+            }
+            try {
+              entity.listSync(followLinks: false);
+              if (!roots.contains(entity.path)) {
+                roots.add(entity.path);
+              }
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Respaldo con /proc/mounts si el listado directo de /storage estuviera restringido
+    if (roots.length <= 1) {
+      try {
+        final mountsFile = File('/proc/mounts');
+        if (mountsFile.existsSync()) {
+          for (final line in mountsFile.readAsLinesSync()) {
+            final parts = line.split(' ');
+            if (parts.length >= 2) {
+              final mountPoint = parts[1];
+              if (mountPoint.startsWith('/storage/') &&
+                  !mountPoint.startsWith('/storage/emulated') &&
+                  !mountPoint.startsWith('/storage/self')) {
+                final d = Directory(mountPoint);
+                if (d.existsSync() && !roots.contains(mountPoint)) {
+                  try {
+                    d.listSync(followLinks: false);
+                    roots.add(mountPoint);
+                  } catch (_) {}
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    return roots;
+  }
+
+  bool _isSdCardPath(String path) {
+    return _sdCardRoots.any((sdRoot) => path.startsWith(sdRoot));
+  }
+
   Future<void> _scanStorage() async {
     setState(() => _isLoading = true);
     try {
-      final root = Directory(_rootStoragePath);
-      final foundMedia = <MediaItem>[];
+      final allRoots = _discoverStorageRoots();
+      final sdRoots =
+          allRoots.where((r) => r != _internalStorageRoot).toList();
+      _sdCardRoots = sdRoots;
 
-      if (await root.exists()) {
-        await _walkDirectory(root, 0, foundMedia);
+      final foundMedia = <MediaItem>[];
+      for (final rootPath in allRoots) {
+        final rootDir = Directory(rootPath);
+        if (await rootDir.exists()) {
+          final isSd = rootPath != _internalStorageRoot;
+          await _walkDirectory(rootDir, rootPath, isSd, 0, foundMedia);
+        }
       }
 
       foundMedia.sort((a, b) => b.modified.compareTo(a.modified));
@@ -390,6 +543,8 @@ class _SortioHomePageState extends State<SortioHomePage>
         _isLoading = false;
         _clampCurrentIndex();
       });
+
+      unawaited(_hydrateVideoDurations());
     } catch (e) {
       if (!mounted) return;
       setState(() => _isLoading = false);
@@ -397,8 +552,63 @@ class _SortioHomePageState extends State<SortioHomePage>
     }
   }
 
+  Future<void> _hydrateVideoDurations() async {
+    try {
+      PhotoManager.setIgnorePermissionCheck(true);
+      final videos = await PhotoManager.getAssetListRange(
+        start: 0,
+        end: 10000,
+        type: RequestType.video,
+      );
+      if (videos.isEmpty) return;
+
+      final durationByRelAndName = <String, int>{};
+      final durationByName = <String, int>{};
+
+      for (final asset in videos) {
+        final title = asset.title?.toLowerCase();
+        if (title == null || title.isEmpty || asset.duration <= 0) continue;
+        final rel = (asset.relativePath ?? '')
+            .replaceAll(RegExp(r'^/+|/+$'), '')
+            .toLowerCase();
+        durationByRelAndName['$rel/$title'] = asset.duration;
+        durationByName.putIfAbsent(title, () => asset.duration);
+      }
+
+      if (!mounted) return;
+      bool changed = false;
+      final updated = _allMedia.map((item) {
+        if (item.type != MediaType.video || item.durationSeconds != null) {
+          return item;
+        }
+        final nameLower = item.name.toLowerCase();
+        final relFolder = _basename(item.albumPath).toLowerCase();
+        int? dur;
+        for (final entry in durationByRelAndName.entries) {
+          if (entry.key.endsWith('/$relFolder/$nameLower') ||
+              entry.key == '$relFolder/$nameLower') {
+            dur = entry.value;
+            break;
+          }
+        }
+        dur ??= durationByName[nameLower];
+        if (dur != null && dur > 0) {
+          changed = true;
+          return item.copyWith(durationSeconds: dur);
+        }
+        return item;
+      }).toList();
+
+      if (changed && mounted) {
+        setState(() => _allMedia = updated);
+      }
+    } catch (_) {}
+  }
+
   Future<void> _walkDirectory(
     Directory dir,
+    String storageRoot,
+    bool isSd,
     int depth,
     List<MediaItem> out,
   ) async {
@@ -415,15 +625,13 @@ class _SortioHomePageState extends State<SortioHomePage>
       return;
     }
 
-    // Saltar carpetas con .nomedia
-    if (depth > 0 &&
-        entities.any((e) => _basename(e.path) == '.nomedia')) {
+    if (depth > 0 && entities.any((e) => _basename(e.path) == '.nomedia')) {
       return;
     }
 
     for (final entity in entities) {
       if (entity is Directory) {
-        await _walkDirectory(entity, depth + 1, out);
+        await _walkDirectory(entity, storageRoot, isSd, depth + 1, out);
       } else if (entity is File) {
         final ext = _extension(entity.path);
         MediaType? type;
@@ -438,8 +646,8 @@ class _SortioHomePageState extends State<SortioHomePage>
           final stat = entity.statSync();
           if (stat.size <= 0) continue;
           final parentPath = entity.parent.path;
-          final albumName = parentPath == _rootStoragePath
-              ? 'Internal Storage'
+          final albumName = parentPath == storageRoot
+              ? (isSd ? 'SD Card' : 'Internal Storage')
               : _basename(parentPath);
           out.add(
             MediaItem(
@@ -450,11 +658,10 @@ class _SortioHomePageState extends State<SortioHomePage>
               type: type,
               modified: stat.modified,
               sizeBytes: stat.size,
+              isOnSdCard: isSd,
             ),
           );
-        } catch (_) {
-          // Ignorar archivos bloqueados
-        }
+        } catch (_) {}
       }
     }
   }
@@ -473,18 +680,21 @@ class _SortioHomePageState extends State<SortioHomePage>
     final folders = buckets.entries.map((entry) {
       final items = entry.value;
       items.sort((a, b) => b.modified.compareTo(a.modified));
-      final latestImage = items.cast<MediaItem?>().firstWhere(
-            (i) => i!.type == MediaType.image,
-            orElse: () => null,
-          );
+      final latest = items.isNotEmpty ? items.first : null;
+      final isSd = _isSdCardPath(entry.key);
+      final name = entry.key == _internalStorageRoot
+          ? 'Internal Storage'
+          : _sdCardRoots.contains(entry.key)
+              ? 'SD Card'
+              : _basename(entry.key);
+
       return AlbumFolder(
-        name: entry.key == _rootStoragePath
-            ? 'Internal Storage'
-            : _basename(entry.key),
+        name: name,
         path: entry.key,
         itemCount: items.length,
-        thumbnailImagePath: latestImage?.path,
-        hasOnlyVideos: items.isNotEmpty && latestImage == null,
+        thumbnailPath: latest?.path,
+        thumbnailType: latest?.type,
+        isOnSdCard: isSd,
       );
     }).toList();
 
@@ -493,9 +703,14 @@ class _SortioHomePageState extends State<SortioHomePage>
   }
 
   List<MediaItem> get _filteredMedia {
+    final selectedSet = _selectedAlbumPaths;
+    if (selectedSet != null && selectedSet.isEmpty) {
+      return const [];
+    }
+
     final list = _allMedia.where((item) {
       final matchAlbum =
-          _selectedAlbumPath == null || item.albumPath == _selectedAlbumPath;
+          selectedSet == null || selectedSet.contains(item.albumPath);
       final matchDate = _selectedDateFilter.matches(item.modified);
       return matchAlbum && matchDate;
     }).toList();
@@ -532,12 +747,11 @@ class _SortioHomePageState extends State<SortioHomePage>
         '${item.modified.year}-${item.modified.month.toString().padLeft(2, '0')}',
       );
     }
-    final list = set.toList()..sort((a, b) => b.compareTo(a));
-    return list;
+    return set.toList()..sort((a, b) => b.compareTo(a));
   }
 
   bool get _isFilterActive =>
-      _selectedAlbumPath != null ||
+      _selectedAlbumPaths != null ||
       _selectedDateFilter != const DateFilter.all();
 
   void _clampCurrentIndex() {
@@ -548,9 +762,6 @@ class _SortioHomePageState extends State<SortioHomePage>
       _currentIndex = len - 1;
     } else if (_currentIndex < 0) {
       _currentIndex = 0;
-    }
-    if (_pageController.hasClients && len > 0) {
-      _pageController.jumpToPage(_currentIndex);
     }
   }
 
@@ -563,24 +774,40 @@ class _SortioHomePageState extends State<SortioHomePage>
   }
 
   // ==========================================================================
-  // CORE PHYSICAL FILE ACTIONS (MOVE, DELETE, UNDO, CREATE FOLDER)
+  // CORE PHYSICAL FILE OPERATIONS (INTERNAL <-> SD CARD + MEDIASTORE)
   // ==========================================================================
   Future<File> _moveFilePhysically(File source, Directory targetDir) async {
     if (!await targetDir.exists()) {
       await targetDir.create(recursive: true);
     }
     final destFile = _resolveUniqueDestination(targetDir, _basename(source.path));
+    final sourcePath = source.path;
+
+    File resultFile;
     try {
-      return await source.rename(destFile.path);
+      resultFile = await source.rename(destFile.path);
     } on FileSystemException {
+      // Cruce entre almacenamientos distintos (Memoria Interna <-> Tarjeta SD)
+      final sourceLen = await source.length();
       final copied = await source.copy(destFile.path);
-      if (await copied.length() == await source.length()) {
-        await source.delete();
-        return copied;
-      } else {
+      if (!await copied.exists() || await copied.length() != sourceLen) {
         if (await copied.exists()) await copied.delete();
-        throw Exception('Error verificando copia de archivo');
+        throw Exception('Error verificando copia entre almacenamientos');
       }
+      await source.delete();
+      resultFile = copied;
+    }
+
+    VideoThumbCache.renameKey(sourcePath, resultFile.path);
+    unawaited(_refreshMediaStore([sourcePath, resultFile.path]));
+    return resultFile;
+  }
+
+  Future<void> _refreshMediaStore(List<String> paths) async {
+    for (final path in paths) {
+      try {
+        await MediaScanner.loadMedia(path: path);
+      } catch (_) {}
     }
   }
 
@@ -598,8 +825,18 @@ class _SortioHomePageState extends State<SortioHomePage>
     return candidate;
   }
 
-  Future<void> _moveCurrentToAlbum(AlbumFolder target) async {
+  Future<void> _handleAlbumTap(AlbumFolder target) async {
     if (_isMoving) return;
+
+    if (_isGridViewMode && _gridSelectedPaths.isNotEmpty) {
+      final selectedItems = _filteredMedia
+          .where((item) => _gridSelectedPaths.contains(item.path))
+          .toList();
+      if (selectedItems.isEmpty) return;
+      await _moveItemsBatch(selectedItems, target);
+      return;
+    }
+
     final currentList = _filteredMedia;
     if (_currentIndex >= currentList.length) return;
     final item = currentList[_currentIndex];
@@ -607,144 +844,219 @@ class _SortioHomePageState extends State<SortioHomePage>
     if (item.albumPath == target.path) {
       if (_currentIndex < currentList.length - 1) {
         setState(() => _currentIndex++);
-        _pageController.jumpToPage(_currentIndex);
       }
       _showToast('Ya está en ${target.name}');
       return;
     }
 
+    await _moveItemsBatch([item], target, advanceSingle: true);
+  }
+
+  Future<void> _moveItemsBatch(
+    List<MediaItem> itemsToMove,
+    AlbumFolder target, {
+    bool advanceSingle = false,
+  }) async {
     setState(() => _isMoving = true);
-    try {
-      final destFile = await _moveFilePhysically(
-        File(item.path),
-        Directory(target.path),
-      );
+    final batchUndo = <UndoEntry>[];
+    final updates = <String, MediaItem>{};
+    int failures = 0;
 
-      final record = UndoRecord(
-        currentFilePath: destFile.path,
-        originalFilePath: item.path,
-        wasDeleted: false,
-        mediaType: item.type,
-        modified: item.modified,
-        sizeBytes: item.sizeBytes,
-      );
+    for (final item in itemsToMove) {
+      if (item.albumPath == target.path) continue;
+      try {
+        final destFile = await _moveFilePhysically(
+          File(item.path),
+          Directory(target.path),
+        );
+        batchUndo.add(
+          UndoEntry(
+            currentFilePath: destFile.path,
+            originalFilePath: item.path,
+            wasDeleted: false,
+            mediaType: item.type,
+            modified: item.modified,
+            sizeBytes: item.sizeBytes,
+            durationSeconds: item.durationSeconds,
+          ),
+        );
+        updates[item.path] = item.copyWith(
+          path: destFile.path,
+          name: _basename(destFile.path),
+          albumPath: target.path,
+          albumName: target.name,
+          isOnSdCard: target.isOnSdCard,
+        );
+      } catch (_) {
+        failures++;
+      }
+    }
 
-      final updatedItem = item.copyWith(
-        path: destFile.path,
-        name: _basename(destFile.path),
-        albumPath: target.path,
-        albumName: target.name,
-      );
+    if (!mounted) return;
+    final updatedAll =
+        _allMedia.map((e) => updates[e.path] ?? e).toList();
+    final updatedAlbums = _buildAlbumsFromMedia(updatedAll);
 
-      final updatedAll = _allMedia
-          .map((e) => e.path == item.path ? updatedItem : e)
-          .toList();
-      final updatedAlbums = _buildAlbumsFromMedia(updatedAll);
-
-      setState(() {
-        _allMedia = updatedAll;
-        _allAlbums = updatedAlbums;
-        _undoStack.add(record);
+    setState(() {
+      _allMedia = updatedAll;
+      _allAlbums = updatedAlbums;
+      if (batchUndo.isNotEmpty) {
+        _undoStack.add(batchUndo);
         if (_undoStack.length > 50) _undoStack.removeAt(0);
-        if (_selectedAlbumPath == null) {
-          _currentIndex++;
-        }
-        _clampCurrentIndex();
-        _isMoving = false;
-      });
-      _showToast('Movido a ${target.name}');
-    } catch (e) {
-      setState(() => _isMoving = false);
-      _showToast('No se pudo mover: $e');
+      }
+      _gridSelectedPaths.clear();
+      if (advanceSingle &&
+          (_selectedAlbumPaths == null ||
+              _selectedAlbumPaths!.contains(target.path))) {
+        _currentIndex++;
+      }
+      _clampCurrentIndex();
+      _isMoving = false;
+    });
+
+    if (batchUndo.isNotEmpty) {
+      final count = batchUndo.length;
+      _showToast(
+        count == 1
+            ? 'Movido a ${target.name}'
+            : '$count archivos movidos a ${target.name}',
+      );
+    } else if (failures > 0) {
+      _showToast('No se pudieron mover $failures archivo(s)');
     }
   }
 
-  Future<void> _deleteCurrentMedia() async {
+  Future<void> _deleteSelectionOrCurrent() async {
     if (_isMoving) return;
-    final currentList = _filteredMedia;
-    if (_currentIndex >= currentList.length) return;
-    final item = currentList[_currentIndex];
+
+    final List<MediaItem> itemsToDelete;
+    if (_isGridViewMode && _gridSelectedPaths.isNotEmpty) {
+      itemsToDelete = _filteredMedia
+          .where((item) => _gridSelectedPaths.contains(item.path))
+          .toList();
+    } else {
+      final list = _filteredMedia;
+      if (_currentIndex >= list.length) return;
+      itemsToDelete = [list[_currentIndex]];
+    }
+
+    if (itemsToDelete.isEmpty) return;
 
     setState(() => _isMoving = true);
-    try {
-      final tempDir = await getTemporaryDirectory();
-      final trashDir = Directory('${tempDir.path}/.SortioTrash');
-      final trashedFile = await _moveFilePhysically(File(item.path), trashDir);
+    final tempDir = await getTemporaryDirectory();
+    final trashDir = Directory('${tempDir.path}/.SortioTrash');
+    final batchUndo = <UndoEntry>[];
+    final deletedPaths = <String>{};
 
-      final record = UndoRecord(
-        currentFilePath: trashedFile.path,
-        originalFilePath: item.path,
-        wasDeleted: true,
-        mediaType: item.type,
-        modified: item.modified,
-        sizeBytes: item.sizeBytes,
-      );
+    for (final item in itemsToDelete) {
+      try {
+        final trashed = await _moveFilePhysically(File(item.path), trashDir);
+        deletedPaths.add(item.path);
+        batchUndo.add(
+          UndoEntry(
+            currentFilePath: trashed.path,
+            originalFilePath: item.path,
+            wasDeleted: true,
+            mediaType: item.type,
+            modified: item.modified,
+            sizeBytes: item.sizeBytes,
+            durationSeconds: item.durationSeconds,
+          ),
+        );
+      } catch (_) {}
+    }
 
-      final updatedAll =
-          _allMedia.where((e) => e.path != item.path).toList();
-      final updatedAlbums = _buildAlbumsFromMedia(updatedAll);
+    if (!mounted) return;
+    final updatedAll =
+        _allMedia.where((e) => !deletedPaths.contains(e.path)).toList();
+    final updatedAlbums = _buildAlbumsFromMedia(updatedAll);
 
-      setState(() {
-        _allMedia = updatedAll;
-        _allAlbums = updatedAlbums;
-        _undoStack.add(record);
+    setState(() {
+      _allMedia = updatedAll;
+      _allAlbums = updatedAlbums;
+      if (batchUndo.isNotEmpty) {
+        _undoStack.add(batchUndo);
         if (_undoStack.length > 50) _undoStack.removeAt(0);
-        _clampCurrentIndex();
-        _isMoving = false;
-      });
-      _showToast('Eliminado (toca Deshacer para restaurar)');
-    } catch (e) {
-      setState(() => _isMoving = false);
-      _showToast('No se pudo eliminar: $e');
+      }
+      _gridSelectedPaths.clear();
+      _clampCurrentIndex();
+      _isMoving = false;
+    });
+
+    if (batchUndo.isNotEmpty) {
+      _showToast(
+        batchUndo.length == 1
+            ? 'Eliminado (toca Deshacer para restaurar)'
+            : '${batchUndo.length} eliminados (toca Deshacer para restaurar)',
+      );
     }
   }
 
   Future<void> _undoLastAction() async {
     if (_isMoving || _undoStack.isEmpty) return;
-    final record = _undoStack.removeLast();
+    final batch = _undoStack.removeLast();
 
     setState(() => _isMoving = true);
-    try {
-      final originalFile = File(record.originalFilePath);
-      final originalDir = originalFile.parent;
-      final restoredFile = await _moveFilePhysically(
-        File(record.currentFilePath),
-        originalDir,
-      );
+    final restoredItems = <MediaItem>[];
+    final pathsToReplace = <String>{};
 
-      final restoredItem = MediaItem(
-        path: restoredFile.path,
-        name: _basename(restoredFile.path),
-        albumPath: originalDir.path,
-        albumName: originalDir.path == _rootStoragePath
+    for (final entry in batch) {
+      try {
+        final originalFile = File(entry.originalFilePath);
+        final originalDir = originalFile.parent;
+        final restoredFile = await _moveFilePhysically(
+          File(entry.currentFilePath),
+          originalDir,
+        );
+        pathsToReplace.add(entry.currentFilePath);
+        final isSd = _isSdCardPath(originalDir.path);
+        final albumName = originalDir.path == _internalStorageRoot
             ? 'Internal Storage'
-            : _basename(originalDir.path),
-        type: record.mediaType,
-        modified: record.modified,
-        sizeBytes: record.sizeBytes,
-      );
+            : _sdCardRoots.contains(originalDir.path)
+                ? 'SD Card'
+                : _basename(originalDir.path);
 
-      final baseList = record.wasDeleted
-          ? [..._allMedia, restoredItem]
-          : [
-              ..._allMedia.where((e) => e.path != record.currentFilePath),
-              restoredItem,
-            ];
-      final updatedAlbums = _buildAlbumsFromMedia(baseList);
+        restoredItems.add(
+          MediaItem(
+            path: restoredFile.path,
+            name: _basename(restoredFile.path),
+            albumPath: originalDir.path,
+            albumName: albumName,
+            type: entry.mediaType,
+            modified: entry.modified,
+            sizeBytes: entry.sizeBytes,
+            durationSeconds: entry.durationSeconds,
+            isOnSdCard: isSd,
+          ),
+        );
+      } catch (_) {}
+    }
 
-      setState(() {
-        _allMedia = baseList;
-        _allAlbums = updatedAlbums;
-        final idx =
-            _filteredMedia.indexWhere((e) => e.path == restoredItem.path);
+    if (!mounted) return;
+    final baseList = [
+      ..._allMedia.where((e) => !pathsToReplace.contains(e.path)),
+      ...restoredItems,
+    ];
+    final updatedAlbums = _buildAlbumsFromMedia(baseList);
+
+    setState(() {
+      _allMedia = baseList;
+      _allAlbums = updatedAlbums;
+      if (restoredItems.isNotEmpty) {
+        final idx = _filteredMedia
+            .indexWhere((e) => e.path == restoredItems.first.path);
         _currentIndex = idx >= 0 ? idx : 0;
-        _clampCurrentIndex();
-        _isMoving = false;
-      });
-      _showToast('Restaurado a ${restoredItem.albumName}');
-    } catch (e) {
-      setState(() => _isMoving = false);
-      _showToast('Error al deshacer: $e');
+      }
+      _clampCurrentIndex();
+      _isMoving = false;
+    });
+
+    if (restoredItems.isNotEmpty) {
+      _showToast(
+        restoredItems.length == 1
+            ? 'Restaurado a ${restoredItems.first.albumName}'
+            : '${restoredItems.length} archivos restaurados',
+      );
     }
   }
 
@@ -753,7 +1065,7 @@ class _SortioHomePageState extends State<SortioHomePage>
         rawName.trim().replaceAll(RegExp(r'[/\\:*?"<>|]'), '_');
     if (sanitized.isEmpty) return;
 
-    final dir = Directory('$_rootStoragePath/Pictures/$sanitized');
+    final dir = Directory('$_internalStorageRoot/Pictures/$sanitized');
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
@@ -778,7 +1090,7 @@ class _SortioHomePageState extends State<SortioHomePage>
         }
       }
     }
-    _undoStack.removeWhere((r) => r.wasDeleted);
+    _undoStack.removeWhere((batch) => batch.every((e) => e.wasDeleted));
     setState(() {});
     _showToast(
       count > 0
@@ -788,7 +1100,7 @@ class _SortioHomePageState extends State<SortioHomePage>
   }
 
   // ==========================================================================
-  // MODALS (FILTER, ALBUM SETTINGS, GRID OVERVIEW, CREATE FOLDER)
+  // MODALS (FILTER MULTI-SELECT, ALBUM SETTINGS, CREATE FOLDER)
   // ==========================================================================
   void _openFilterSheet() {
     showModalBottomSheet<void>(
@@ -798,19 +1110,22 @@ class _SortioHomePageState extends State<SortioHomePage>
       builder: (ctx) => _FilterBottomSheet(
         albums: _allAlbums,
         availableMonths: _availableMonths,
-        initialAlbumPath: _selectedAlbumPath,
+        initialSelectedAlbumPaths: _selectedAlbumPaths,
         initialDateFilter: _selectedDateFilter,
-        countMatcher: (albumPath, dateFilter) {
+        countMatcher: (albumSet, dateFilter) {
+          if (albumSet != null && albumSet.isEmpty) return 0;
           return _allMedia.where((item) {
-            final matchAlbum = albumPath == null || item.albumPath == albumPath;
+            final matchAlbum =
+                albumSet == null || albumSet.contains(item.albumPath);
             final matchDate = dateFilter.matches(item.modified);
             return matchAlbum && matchDate;
           }).length;
         },
-        onApply: (albumPath, dateFilter) {
+        onApply: (albumSet, dateFilter) {
           setState(() {
-            _selectedAlbumPath = albumPath;
+            _selectedAlbumPaths = albumSet;
             _selectedDateFilter = dateFilter;
+            _gridSelectedPaths.clear();
             _currentIndex = 0;
             _clampCurrentIndex();
           });
@@ -873,115 +1188,6 @@ class _SortioHomePageState extends State<SortioHomePage>
     );
   }
 
-  void _openGridOverviewSheet() {
-    final items = _filteredMedia;
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => Container(
-        height: MediaQuery.of(context).size.height * 0.72,
-        decoration: const BoxDecoration(
-          color: SortioColors.sheet,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-        ),
-        child: Column(
-          children: [
-            const SizedBox(height: 10),
-            Container(
-              width: 38,
-              height: 4,
-              decoration: BoxDecoration(
-                color: const Color(0xFF3A3A3C),
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    _selectedAlbumPath == null
-                        ? 'All albums'
-                        : _basename(_selectedAlbumPath!),
-                    style: const TextStyle(
-                      color: SortioColors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  Text(
-                    '${items.length} items',
-                    style: const TextStyle(
-                      color: SortioColors.textSecondary,
-                      fontSize: 13,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Expanded(
-              child: GridView.builder(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 20),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 4,
-                  crossAxisSpacing: 4,
-                  mainAxisSpacing: 4,
-                ),
-                itemCount: items.length,
-                itemBuilder: (_, idx) {
-                  final item = items[idx];
-                  final isCurrent = idx == _currentIndex;
-                  return GestureDetector(
-                    onTap: () {
-                      setState(() => _currentIndex = idx);
-                      _pageController.jumpToPage(idx);
-                      Navigator.pop(ctx);
-                    },
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: SortioColors.cardElevated,
-                        borderRadius: BorderRadius.circular(6),
-                        border: isCurrent
-                            ? Border.all(color: SortioColors.yellow, width: 2)
-                            : null,
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          if (item.type == MediaType.image)
-                            Image.file(
-                              File(item.path),
-                              cacheWidth: 180,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, __, ___) => const Icon(
-                                Icons.broken_image_outlined,
-                                color: SortioColors.textMuted,
-                              ),
-                            )
-                          else
-                            const Center(
-                              child: Icon(
-                                Icons.play_circle_fill,
-                                color: SortioColors.white,
-                                size: 30,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   void _openCreateAlbumDialog() {
     final controller = TextEditingController();
     showDialog<void>(
@@ -990,7 +1196,8 @@ class _SortioHomePageState extends State<SortioHomePage>
         backgroundColor: SortioColors.sheet,
         title: const Text(
           'Nuevo álbum',
-          style: TextStyle(color: SortioColors.white, fontWeight: FontWeight.bold),
+          style:
+              TextStyle(color: SortioColors.white, fontWeight: FontWeight.bold),
         ),
         content: TextField(
           controller: controller,
@@ -1030,7 +1237,8 @@ class _SortioHomePageState extends State<SortioHomePage>
               Navigator.pop(ctx);
               _createNewAlbum(text);
             },
-            child: const Text('Crear', style: TextStyle(fontWeight: FontWeight.bold)),
+            child: const Text('Crear',
+                style: TextStyle(fontWeight: FontWeight.bold)),
           ),
         ],
       ),
@@ -1039,7 +1247,7 @@ class _SortioHomePageState extends State<SortioHomePage>
 
   // ==========================================================================
   // BUILD UI
-  // ============================================================================
+  // ==========================================================================
   @override
   Widget build(BuildContext context) {
     if (!_hasPermission) {
@@ -1053,87 +1261,142 @@ class _SortioHomePageState extends State<SortioHomePage>
             : null;
     final destAlbums = _destinationAlbums;
 
-    return Scaffold(
-      backgroundColor: SortioColors.black,
-      body: Stack(
-        children: [
-          SafeArea(
-            bottom: false,
-            child: Column(
-              children: [
-                _buildTopBar(filtered.length, current),
-                _buildMetadataHeader(current),
-                Expanded(
-                  child: _MediaViewerArea(
-                    items: filtered,
-                    currentIndex: _currentIndex,
-                    pageController: _pageController,
-                    isMuted: _isMuted,
-                    canUndo: _undoStack.isNotEmpty,
-                    isFilterActive: _isFilterActive,
-                    onPageChanged: (idx) => setState(() => _currentIndex = idx),
-                    onUndo: _undoLastAction,
-                    onToggleMute: () => setState(() => _isMuted = !_isMuted),
-                    onShare: (item) => Share.shareXFiles([XFile(item.path)]),
-                    onClearFilter: () {
-                      setState(() {
-                        _selectedAlbumPath = null;
-                        _selectedDateFilter = const DateFilter.all();
-                        _currentIndex = 0;
-                        _clampCurrentIndex();
-                      });
-                    },
+    return PopScope(
+      canPop: !_isGridViewMode && _gridSelectedPaths.isEmpty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_gridSelectedPaths.isNotEmpty) {
+          setState(() => _gridSelectedPaths.clear());
+        } else if (_isGridViewMode) {
+          setState(() => _isGridViewMode = false);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: SortioColors.black,
+        body: Stack(
+          children: [
+            SafeArea(
+              bottom: false,
+              child: Column(
+                children: [
+                  _buildTopBar(filtered.length, current),
+                  if (_isGridViewMode)
+                    _buildGridSubHeader()
+                  else
+                    _buildMetadataHeader(current),
+                  Expanded(
+                    child: _isGridViewMode
+                        ? _GridMediaBrowser(
+                            items: filtered,
+                            selectedPaths: _gridSelectedPaths,
+                            currentIndex: _currentIndex,
+                            isFilterActive: _isFilterActive,
+                            onTapItem: (idx) {
+                              final item = filtered[idx];
+                              if (_gridSelectedPaths.isNotEmpty) {
+                                setState(() {
+                                  if (_gridSelectedPaths.contains(item.path)) {
+                                    _gridSelectedPaths.remove(item.path);
+                                  } else {
+                                    _gridSelectedPaths.add(item.path);
+                                  }
+                                });
+                              } else {
+                                setState(() {
+                                  _currentIndex = idx;
+                                  _isGridViewMode = false;
+                                });
+                              }
+                            },
+                            onSelectionChanged: (newSet) {
+                              setState(() {
+                                _gridSelectedPaths
+                                  ..clear()
+                                  ..addAll(newSet);
+                              });
+                            },
+                            onClearFilter: () {
+                              setState(() {
+                                _selectedAlbumPaths = null;
+                                _selectedDateFilter = const DateFilter.all();
+                                _currentIndex = 0;
+                                _clampCurrentIndex();
+                              });
+                            },
+                          )
+                        : _MediaViewerArea(
+                            items: filtered,
+                            currentIndex: _currentIndex,
+                            isMuted: _isMuted,
+                            canUndo: _undoStack.isNotEmpty,
+                            isFilterActive: _isFilterActive,
+                            onPageChanged: (idx) =>
+                                setState(() => _currentIndex = idx),
+                            onUndo: _undoLastAction,
+                            onToggleMute: () =>
+                                setState(() => _isMuted = !_isMuted),
+                            onShare: (item) =>
+                                Share.shareXFiles([XFile(item.path)]),
+                            onClearFilter: () {
+                              setState(() {
+                                _selectedAlbumPaths = null;
+                                _selectedDateFilter = const DateFilter.all();
+                                _currentIndex = 0;
+                                _clampCurrentIndex();
+                              });
+                            },
+                          ),
                   ),
-                ),
-                _buildMoveToAlbumPanel(destAlbums),
-              ],
-            ),
-          ),
-          if (_isLoading)
-            Container(
-              color: Colors.black54,
-              child: const Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(color: SortioColors.yellow),
-                    SizedBox(height: 12),
-                    Text(
-                      'Escaneando carpetas...',
-                      style: TextStyle(color: SortioColors.white, fontSize: 13),
-                    ),
-                  ],
-                ),
+                  _buildMoveToAlbumPanel(destAlbums),
+                ],
               ),
             ),
-          if (_statusMessage != null)
-            Positioned(
-              top: MediaQuery.of(context).padding.top + 78,
-              left: 24,
-              right: 24,
-              child: Center(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
+            if (_isLoading)
+              Container(
+                color: Colors.black54,
+                child: const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(color: SortioColors.yellow),
+                      SizedBox(height: 12),
+                      Text(
+                        'Escaneando almacenamiento interno y SD...',
+                        style: TextStyle(color: SortioColors.white, fontSize: 13),
+                      ),
+                    ],
                   ),
-                  decoration: BoxDecoration(
-                    color: SortioColors.cardElevated,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: SortioColors.border),
-                  ),
-                  child: Text(
-                    _statusMessage!,
-                    style: const TextStyle(
-                      color: SortioColors.white,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
+                ),
+              ),
+            if (_statusMessage != null)
+              Positioned(
+                top: MediaQuery.of(context).padding.top + 78,
+                left: 24,
+                right: 24,
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: SortioColors.cardElevated,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: SortioColors.border),
+                    ),
+                    child: Text(
+                      _statusMessage!,
+                      style: const TextStyle(
+                        color: SortioColors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1183,7 +1446,7 @@ class _SortioHomePageState extends State<SortioHomePage>
                 ),
                 const SizedBox(height: 10),
                 const Text(
-                  'Sortio necesita permiso MANAGE_EXTERNAL_STORAGE para leer y mover fotos y videos entre carpetas reales al instante sin pedir confirmación por cada archivo.',
+                  'Sortio necesita permiso MANAGE_EXTERNAL_STORAGE para leer y mover fotos y videos entre carpetas de memoria interna y tarjeta SD sin pedir confirmación por cada archivo.',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     color: SortioColors.textSecondary,
@@ -1223,6 +1486,9 @@ class _SortioHomePageState extends State<SortioHomePage>
 
   Widget _buildTopBar(int totalCount, MediaItem? current) {
     final displayPos = totalCount == 0 ? 0 : _currentIndex + 1;
+    final canTrash = (_isGridViewMode && _gridSelectedPaths.isNotEmpty) ||
+        (!_isGridViewMode && current != null);
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 4, 4, 0),
       child: Row(
@@ -1286,12 +1552,23 @@ class _SortioHomePageState extends State<SortioHomePage>
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 IconButton(
-                  onPressed: totalCount > 0 ? _openGridOverviewSheet : null,
+                  onPressed: totalCount > 0 || _isGridViewMode
+                      ? () {
+                          setState(() {
+                            _isGridViewMode = !_isGridViewMode;
+                            if (!_isGridViewMode) {
+                              _gridSelectedPaths.clear();
+                            }
+                          });
+                        }
+                      : null,
                   icon: Icon(
                     Icons.grid_view_rounded,
-                    color: totalCount > 0
-                        ? SortioColors.white
-                        : const Color(0xFF48484A),
+                    color: _isGridViewMode
+                        ? SortioColors.yellow
+                        : totalCount > 0
+                            ? SortioColors.white
+                            : const Color(0xFF48484A),
                     size: 21,
                   ),
                 ),
@@ -1308,10 +1585,10 @@ class _SortioHomePageState extends State<SortioHomePage>
                   ),
                 ),
                 IconButton(
-                  onPressed: current != null ? _deleteCurrentMedia : null,
+                  onPressed: canTrash ? _deleteSelectionOrCurrent : null,
                   icon: Icon(
                     Icons.delete_outline,
-                    color: current != null
+                    color: canTrash
                         ? SortioColors.white
                         : const Color(0xFF48484A),
                     size: 22,
@@ -1325,17 +1602,60 @@ class _SortioHomePageState extends State<SortioHomePage>
     );
   }
 
+  Widget _buildGridSubHeader() {
+    final selCount = _gridSelectedPaths.length;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (selCount == 0)
+            const Text(
+              'Tap to open  ·  Hold and drag to select',
+              style: TextStyle(
+                color: SortioColors.textSecondary,
+                fontSize: 12.5,
+              ),
+            )
+          else ...[
+            Text(
+              '$selCount selected',
+              style: const TextStyle(
+                color: SortioColors.yellow,
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(width: 12),
+            GestureDetector(
+              onTap: () => setState(() => _gridSelectedPaths.clear()),
+              child: const Text(
+                'Clear',
+                style: TextStyle(
+                  color: SortioColors.textSecondary,
+                  fontSize: 12.5,
+                  decoration: TextDecoration.underline,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildMetadataHeader(MediaItem? current) {
     if (current == null) return const SizedBox(height: 16);
     final d = current.modified;
     final formatted =
         '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}  '
         '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+    final sdPrefix = current.isOnSdCard ? 'SD · ' : '';
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Text(
-        '$formatted  –  ${current.albumName}',
+        '$formatted  –  $sdPrefix${current.albumName}',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(
@@ -1350,6 +1670,15 @@ class _SortioHomePageState extends State<SortioHomePage>
   Widget _buildMoveToAlbumPanel(List<AlbumFolder> destAlbums) {
     final rowCount = _isGridExpanded ? 3 : 2;
     final gridHeight = _isGridExpanded ? 232.0 : 156.0;
+
+    final String panelTitle;
+    if (_isGridViewMode && _gridSelectedPaths.isNotEmpty) {
+      panelTitle = 'Move ${_gridSelectedPaths.length} to album';
+    } else if (_isGridViewMode) {
+      panelTitle = 'Select, then tap an album';
+    } else {
+      panelTitle = 'Move To Album';
+    }
 
     return Container(
       color: SortioColors.surface,
@@ -1423,7 +1752,7 @@ class _SortioHomePageState extends State<SortioHomePage>
                         const PopupMenuItem(
                           value: 'rescan',
                           child: Text(
-                            'Reescanear carpetas',
+                            'Reescanear carpetas (Interna y SD)',
                             style: TextStyle(color: SortioColors.white),
                           ),
                         ),
@@ -1433,7 +1762,8 @@ class _SortioHomePageState extends State<SortioHomePage>
                 ),
                 InkWell(
                   borderRadius: BorderRadius.circular(8),
-                  onTap: () => setState(() => _isGridExpanded = !_isGridExpanded),
+                  onTap: () =>
+                      setState(() => _isGridExpanded = !_isGridExpanded),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
@@ -1442,10 +1772,12 @@ class _SortioHomePageState extends State<SortioHomePage>
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Text(
-                          'Move To Album',
+                        Text(
+                          panelTitle,
                           style: TextStyle(
-                            color: SortioColors.white,
+                            color: _gridSelectedPaths.isNotEmpty
+                                ? SortioColors.yellow
+                                : SortioColors.white,
                             fontSize: 13.5,
                             fontWeight: FontWeight.w500,
                           ),
@@ -1504,7 +1836,7 @@ class _SortioHomePageState extends State<SortioHomePage>
                   return _AlbumDestinationCard(
                     album: album,
                     isPinned: isPinned,
-                    onTap: () => _moveCurrentToAlbum(album),
+                    onTap: () => _handleAlbumTap(album),
                   );
                 },
               ),
@@ -1528,7 +1860,387 @@ class _SortioHomePageState extends State<SortioHomePage>
 }
 
 // ============================================================================
-// ALBUM CARD WIDGET
+// 3-COLUMN THUMBNAIL GRID VIEW (TAP TO OPEN, LONG-PRESS + DRAG TO SELECT)
+// ============================================================================
+class _GridMediaBrowser extends StatefulWidget {
+  final List<MediaItem> items;
+  final Set<String> selectedPaths;
+  final int currentIndex;
+  final bool isFilterActive;
+  final ValueChanged<int> onTapItem;
+  final ValueChanged<Set<String>> onSelectionChanged;
+  final VoidCallback onClearFilter;
+
+  const _GridMediaBrowser({
+    required this.items,
+    required this.selectedPaths,
+    required this.currentIndex,
+    required this.isFilterActive,
+    required this.onTapItem,
+    required this.onSelectionChanged,
+    required this.onClearFilter,
+  });
+
+  @override
+  State<_GridMediaBrowser> createState() => _GridMediaBrowserState();
+}
+
+class _GridMediaBrowserState extends State<_GridMediaBrowser> {
+  final ScrollController _scrollController = ScrollController();
+  int? _dragAnchorIdx;
+  Set<String> _dragBaseSelection = {};
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  int? _hitTestIndex(Offset localPos, double gridWidth) {
+    if (widget.items.isEmpty || gridWidth <= 0) return null;
+    const double spacing = 2.0;
+    final double cellSize = (gridWidth - spacing * 2) / 3.0;
+    final double step = cellSize + spacing;
+    final double offset =
+        _scrollController.hasClients ? _scrollController.offset : 0.0;
+
+    final int col = (localPos.dx / step).floor().clamp(0, 2);
+    final int row = ((localPos.dy + offset) / step).floor();
+    if (row < 0) return null;
+    final int idx = row * 3 + col;
+    if (idx < 0 || idx >= widget.items.length) return null;
+    return idx;
+  }
+
+  void _updateDragRange(Offset localPos, double gridWidth, double gridHeight) {
+    final anchor = _dragAnchorIdx;
+    if (anchor == null) return;
+
+    if (_scrollController.hasClients) {
+      if (localPos.dy < 48 && _scrollController.offset > 0) {
+        _scrollController.jumpTo(
+          (_scrollController.offset - 18).clamp(
+            0.0,
+            _scrollController.position.maxScrollExtent,
+          ),
+        );
+      } else if (localPos.dy > gridHeight - 48) {
+        _scrollController.jumpTo(
+          (_scrollController.offset + 18).clamp(
+            0.0,
+            _scrollController.position.maxScrollExtent,
+          ),
+        );
+      }
+    }
+
+    final curr = _hitTestIndex(localPos, gridWidth);
+    if (curr == null) return;
+
+    final start = math.min(anchor, curr);
+    final end = math.max(anchor, curr);
+    final updated = Set<String>.from(_dragBaseSelection);
+    for (int i = start; i <= end; i++) {
+      updated.add(widget.items[i].path);
+    }
+    widget.onSelectionChanged(updated);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.items.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.photo_library_outlined,
+                color: SortioColors.yellow,
+                size: 46,
+              ),
+              const SizedBox(height: 14),
+              Text(
+                widget.isFilterActive
+                    ? 'No hay archivos que coincidan con este filtro'
+                    : 'No se encontraron fotos ni videos',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: SortioColors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              if (widget.isFilterActive) ...[
+                const SizedBox(height: 16),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: SortioColors.yellow,
+                    foregroundColor: SortioColors.black,
+                  ),
+                  onPressed: widget.onClearFilter,
+                  child: const Text(
+                    'Ver todos los álbumes',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final gridWidth = constraints.maxWidth;
+        final gridHeight = constraints.maxHeight;
+
+        return GestureDetector(
+          onLongPressStart: (details) {
+            final idx = _hitTestIndex(details.localPosition, gridWidth);
+            if (idx == null) return;
+            HapticFeedback.selectionClick();
+            _dragAnchorIdx = idx;
+            _dragBaseSelection = Set<String>.from(widget.selectedPaths);
+            final updated = Set<String>.from(_dragBaseSelection)
+              ..add(widget.items[idx].path);
+            widget.onSelectionChanged(updated);
+          },
+          onLongPressMoveUpdate: (details) {
+            _updateDragRange(details.localPosition, gridWidth, gridHeight);
+          },
+          onLongPressEnd: (_) {
+            _dragAnchorIdx = null;
+            _dragBaseSelection = {};
+          },
+          child: GridView.builder(
+            controller: _scrollController,
+            padding: EdgeInsets.zero,
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 3,
+              crossAxisSpacing: 2,
+              mainAxisSpacing: 2,
+              childAspectRatio: 1.0,
+            ),
+            itemCount: widget.items.length,
+            itemBuilder: (_, idx) {
+              final item = widget.items[idx];
+              final isSelected = widget.selectedPaths.contains(item.path);
+              final isCurrent =
+                  widget.selectedPaths.isEmpty && idx == widget.currentIndex;
+
+              return GestureDetector(
+                onTap: () => widget.onTapItem(idx),
+                child: _GridMediaTile(
+                  item: item,
+                  isSelected: isSelected,
+                  isCurrent: isCurrent,
+                  selectionModeActive: widget.selectedPaths.isNotEmpty,
+                ),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _GridMediaTile extends StatelessWidget {
+  final MediaItem item;
+  final bool isSelected;
+  final bool isCurrent;
+  final bool selectionModeActive;
+
+  const _GridMediaTile({
+    required this.item,
+    required this.isSelected,
+    required this.isCurrent,
+    required this.selectionModeActive,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      color: SortioColors.card,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (item.type == MediaType.image)
+            Image.file(
+              File(item.path),
+              cacheWidth: 280,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => const Icon(
+                Icons.broken_image_outlined,
+                color: SortioColors.textMuted,
+              ),
+            )
+          else
+            _AsyncVideoThumbnail(videoPath: item.path),
+
+          if (isSelected)
+            Container(
+              decoration: BoxDecoration(
+                color: const Color(0x44000000),
+                border: Border.all(color: SortioColors.yellow, width: 2.5),
+              ),
+            )
+          else if (isCurrent)
+            Container(
+              decoration: BoxDecoration(
+                border: Border.all(color: const Color(0xAAFFD600), width: 1.5),
+              ),
+            ),
+
+          if (item.type == MediaType.video)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(5, 14, 5, 4),
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Color(0xB8000000)],
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.play_arrow,
+                      color: SortioColors.white,
+                      size: 14,
+                    ),
+                    const SizedBox(width: 2),
+                    Text(
+                      _formatVideoDuration(item.durationSeconds),
+                      style: const TextStyle(
+                        color: SortioColors.white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                        shadows: [
+                          Shadow(color: Colors.black, blurRadius: 4),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+          if (selectionModeActive)
+            Positioned(
+              top: 6,
+              right: 6,
+              child: Container(
+                width: 22,
+                height: 22,
+                decoration: BoxDecoration(
+                  color: isSelected
+                      ? SortioColors.yellow
+                      : const Color(0x66000000),
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: isSelected ? SortioColors.yellow : SortioColors.white,
+                    width: 1.6,
+                  ),
+                ),
+                child: isSelected
+                    ? const Icon(
+                        Icons.check,
+                        color: SortioColors.black,
+                        size: 14,
+                      )
+                    : null,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _formatVideoDuration(int? totalSeconds) {
+    if (totalSeconds == null || totalSeconds <= 0) return 'Video';
+    final minutes = totalSeconds ~/ 60;
+    final seconds = totalSeconds % 60;
+    return '$minutes:${seconds.toString().padLeft(2, '0')}';
+  }
+}
+
+class _AsyncVideoThumbnail extends StatefulWidget {
+  final String videoPath;
+  final double fallbackIconSize;
+
+  const _AsyncVideoThumbnail({
+    required this.videoPath,
+    this.fallbackIconSize = 26,
+  });
+
+  @override
+  State<_AsyncVideoThumbnail> createState() => _AsyncVideoThumbnailState();
+}
+
+class _AsyncVideoThumbnailState extends State<_AsyncVideoThumbnail> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadThumb();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AsyncVideoThumbnail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.videoPath != widget.videoPath) {
+      _loadThumb();
+    }
+  }
+
+  Future<void> _loadThumb() async {
+    final cached = VideoThumbCache.getCached(widget.videoPath);
+    if (cached != null) {
+      if (mounted) setState(() => _bytes = cached);
+      return;
+    }
+    _bytes = null;
+    final loaded = await VideoThumbCache.load(widget.videoPath);
+    if (mounted && loaded != null) {
+      setState(() => _bytes = loaded);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_bytes != null) {
+      return Image.memory(
+        _bytes!,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+      );
+    }
+    return Container(
+      color: SortioColors.cardElevated,
+      child: Center(
+        child: Icon(
+          Icons.videocam_rounded,
+          color: SortioColors.textMuted,
+          size: widget.fallbackIconSize,
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// ALBUM CARD WIDGET (BOTTOM MOVE TO ALBUM GRID)
 // ============================================================================
 class _AlbumDestinationCard extends StatelessWidget {
   final AlbumFolder album;
@@ -1554,9 +2266,8 @@ class _AlbumDestinationCard extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: isPinned
-                  ? const Color(0x66FFD600)
-                  : SortioColors.border,
+              color:
+                  isPinned ? const Color(0x66FFD600) : SortioColors.border,
             ),
           ),
           child: Column(
@@ -1571,6 +2282,15 @@ class _AlbumDestinationCard extends StatelessWidget {
                       child: Icon(
                         Icons.push_pin,
                         color: SortioColors.yellow,
+                        size: 10,
+                      ),
+                    ),
+                  if (album.isOnSdCard)
+                    const Padding(
+                      padding: EdgeInsets.only(right: 2),
+                      child: Icon(
+                        Icons.sd_storage_outlined,
+                        color: SortioColors.textSecondary,
                         size: 10,
                       ),
                     ),
@@ -1609,24 +2329,27 @@ class _AlbumDestinationCard extends StatelessWidget {
                       borderRadius: BorderRadius.circular(6),
                     ),
                     clipBehavior: Clip.antiAlias,
-                    child: album.thumbnailImagePath != null
-                        ? Image.file(
-                            File(album.thumbnailImagePath!),
-                            cacheWidth: 120,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => const Icon(
-                              Icons.folder_outlined,
-                              color: SortioColors.textMuted,
-                              size: 18,
-                            ),
-                          )
-                        : Icon(
-                            album.hasOnlyVideos
-                                ? Icons.videocam_rounded
-                                : Icons.folder_outlined,
+                    child: album.thumbnailPath == null
+                        ? const Icon(
+                            Icons.folder_outlined,
                             color: SortioColors.textMuted,
                             size: 18,
-                          ),
+                          )
+                        : album.thumbnailType == MediaType.video
+                            ? _AsyncVideoThumbnail(
+                                videoPath: album.thumbnailPath!,
+                                fallbackIconSize: 16,
+                              )
+                            : Image.file(
+                                File(album.thumbnailPath!),
+                                cacheWidth: 120,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => const Icon(
+                                  Icons.folder_outlined,
+                                  color: SortioColors.textMuted,
+                                  size: 18,
+                                ),
+                              ),
                   ),
                 ],
               ),
@@ -1644,7 +2367,6 @@ class _AlbumDestinationCard extends StatelessWidget {
 class _MediaViewerArea extends StatefulWidget {
   final List<MediaItem> items;
   final int currentIndex;
-  final PageController pageController;
   final bool isMuted;
   final bool canUndo;
   final bool isFilterActive;
@@ -1657,7 +2379,6 @@ class _MediaViewerArea extends StatefulWidget {
   const _MediaViewerArea({
     required this.items,
     required this.currentIndex,
-    required this.pageController,
     required this.isMuted,
     required this.canUndo,
     required this.isFilterActive,
@@ -1673,6 +2394,7 @@ class _MediaViewerArea extends StatefulWidget {
 }
 
 class _MediaViewerAreaState extends State<_MediaViewerArea> {
+  late final PageController _pageController;
   VideoPlayerController? _videoController;
   String? _loadedVideoPath;
   bool _isScrubbing = false;
@@ -1686,12 +2408,30 @@ class _MediaViewerAreaState extends State<_MediaViewerArea> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.items.isEmpty
+        ? 0
+        : widget.currentIndex.clamp(0, widget.items.length - 1);
+    _pageController = PageController(initialPage: initial);
     _syncVideoController();
   }
 
   @override
   void didUpdateWidget(covariant _MediaViewerArea oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (_pageController.hasClients && widget.items.isNotEmpty) {
+      final target = widget.currentIndex.clamp(0, widget.items.length - 1);
+      final currentPage = _pageController.page?.round();
+      if (currentPage != target) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _pageController.hasClients && widget.items.isNotEmpty) {
+            final clamped =
+                widget.currentIndex.clamp(0, widget.items.length - 1);
+            _pageController.jumpToPage(clamped);
+          }
+        });
+      }
+    }
+
     if (_currentItem?.path != _loadedVideoPath) {
       _syncVideoController();
     } else if (oldWidget.isMuted != widget.isMuted) {
@@ -1701,6 +2441,7 @@ class _MediaViewerAreaState extends State<_MediaViewerArea> {
 
   @override
   void dispose() {
+    _pageController.dispose();
     _disposeVideo();
     super.dispose();
   }
@@ -1753,7 +2494,8 @@ class _MediaViewerAreaState extends State<_MediaViewerArea> {
     final isVideo = current?.type == MediaType.video;
     final vc = _videoController;
     final isReady = isVideo && vc != null && vc.value.isInitialized;
-    final durationMs = isReady ? vc.value.duration.inMilliseconds.toDouble() : 0.0;
+    final durationMs =
+        isReady ? vc.value.duration.inMilliseconds.toDouble() : 0.0;
     final positionMs = isReady
         ? (_isScrubbing ? _scrubMs : vc.value.position.inMilliseconds.toDouble())
         : 0.0;
@@ -1807,7 +2549,7 @@ class _MediaViewerAreaState extends State<_MediaViewerArea> {
                 )
               else
                 PageView.builder(
-                  controller: widget.pageController,
+                  controller: _pageController,
                   itemCount: widget.items.length,
                   onPageChanged: widget.onPageChanged,
                   itemBuilder: (_, idx) {
@@ -1859,12 +2601,9 @@ class _MediaViewerAreaState extends State<_MediaViewerArea> {
                     }
 
                     if (item.type == MediaType.video) {
-                      return const Center(
-                        child: Icon(
-                          Icons.play_circle_outline,
-                          color: SortioColors.white,
-                          size: 64,
-                        ),
+                      return _AsyncVideoThumbnail(
+                        videoPath: item.path,
+                        fallbackIconSize: 54,
                       );
                     }
 
@@ -2038,20 +2777,20 @@ class _MediaViewerAreaState extends State<_MediaViewerArea> {
 }
 
 // ============================================================================
-// FILTER MODAL BOTTOM SHEET (SCREENSHOT 2)
+// FILTER MODAL BOTTOM SHEET (MULTI-SELECT ALBUMS + DATE)
 // ============================================================================
 class _FilterBottomSheet extends StatefulWidget {
   final List<AlbumFolder> albums;
   final List<String> availableMonths;
-  final String? initialAlbumPath;
+  final Set<String>? initialSelectedAlbumPaths;
   final DateFilter initialDateFilter;
-  final int Function(String? albumPath, DateFilter dateFilter) countMatcher;
-  final void Function(String? albumPath, DateFilter dateFilter) onApply;
+  final int Function(Set<String>? albumPaths, DateFilter dateFilter) countMatcher;
+  final void Function(Set<String>? albumPaths, DateFilter dateFilter) onApply;
 
   const _FilterBottomSheet({
     required this.albums,
     required this.availableMonths,
-    required this.initialAlbumPath,
+    required this.initialSelectedAlbumPaths,
     required this.initialDateFilter,
     required this.countMatcher,
     required this.onApply,
@@ -2063,28 +2802,45 @@ class _FilterBottomSheet extends StatefulWidget {
 
 class _FilterBottomSheetState extends State<_FilterBottomSheet> {
   bool _isAlbumsTab = true;
-  late String? _draftAlbumPath;
+  late Set<String> _draftAlbumPaths;
   late DateFilter _draftDateFilter;
 
   @override
   void initState() {
     super.initState();
-    _draftAlbumPath = widget.initialAlbumPath;
+    if (widget.initialSelectedAlbumPaths == null) {
+      _draftAlbumPaths = widget.albums.map((a) => a.path).toSet();
+    } else {
+      _draftAlbumPaths = Set<String>.from(widget.initialSelectedAlbumPaths!);
+    }
     _draftDateFilter = widget.initialDateFilter;
   }
 
-  String get _draftAlbumName {
-    if (_draftAlbumPath == null) return 'All';
-    final match = widget.albums.cast<AlbumFolder?>().firstWhere(
-          (a) => a!.path == _draftAlbumPath,
-          orElse: () => null,
-        );
-    return match?.name ?? 'All';
+  bool get _allAlbumsSelected =>
+      widget.albums.isNotEmpty &&
+      _draftAlbumPaths.length == widget.albums.length;
+
+  Set<String>? get _normalizedSelection =>
+      _allAlbumsSelected ? null : _draftAlbumPaths;
+
+  String get _albumsChipValue {
+    if (_draftAlbumPaths.isEmpty) return 'None';
+    if (_allAlbumsSelected) return 'All';
+    if (_draftAlbumPaths.length == 1) {
+      final path = _draftAlbumPaths.first;
+      final match = widget.albums.cast<AlbumFolder?>().firstWhere(
+            (a) => a!.path == path,
+            orElse: () => null,
+          );
+      return match?.name ?? '1 selected';
+    }
+    return '${_draftAlbumPaths.length} selected';
   }
 
   @override
   Widget build(BuildContext context) {
-    final matchingCount = widget.countMatcher(_draftAlbumPath, _draftDateFilter);
+    final matchingCount =
+        widget.countMatcher(_normalizedSelection, _draftDateFilter);
     final dateOptions = <DateFilter>[
       const DateFilter.all(),
       const DateFilter.today(),
@@ -2092,6 +2848,8 @@ class _FilterBottomSheetState extends State<_FilterBottomSheet> {
       const DateFilter.last30Days(),
       ...widget.availableMonths.map(DateFilter.month),
     ];
+
+    final bool hasMatches = _draftAlbumPaths.isNotEmpty && matchingCount > 0;
 
     return Container(
       padding: EdgeInsets.fromLTRB(
@@ -2139,7 +2897,7 @@ class _FilterBottomSheetState extends State<_FilterBottomSheet> {
               GestureDetector(
                 onTap: () {
                   setState(() {
-                    _draftAlbumPath = null;
+                    _draftAlbumPaths.clear();
                     _draftDateFilter = const DateFilter.all();
                   });
                 },
@@ -2169,9 +2927,9 @@ class _FilterBottomSheetState extends State<_FilterBottomSheet> {
                 child: _SelectorTabCard(
                   icon: Icons.photo_library_outlined,
                   label: 'Albums',
-                  value: _draftAlbumName,
+                  value: _albumsChipValue,
                   selected: _isAlbumsTab,
-                  highlightValue: _draftAlbumPath != null || _isAlbumsTab,
+                  highlightValue: !_allAlbumsSelected,
                   onTap: () => setState(() => _isAlbumsTab = true),
                 ),
               ),
@@ -2205,22 +2963,41 @@ class _FilterBottomSheetState extends State<_FilterBottomSheet> {
                     return _FilterOptionTile(
                       title: 'All albums',
                       count: widget.countMatcher(null, _draftDateFilter),
-                      selected: _draftAlbumPath == null,
-                      onTap: () => setState(() => _draftAlbumPath = null),
+                      selected: _allAlbumsSelected,
+                      onTap: () {
+                        setState(() {
+                          if (_allAlbumsSelected) {
+                            _draftAlbumPaths.clear();
+                          } else {
+                            _draftAlbumPaths =
+                                widget.albums.map((a) => a.path).toSet();
+                          }
+                        });
+                      },
                     );
                   }
                   final album = widget.albums[idx - 1];
+                  final isChecked = _draftAlbumPaths.contains(album.path);
                   return _FilterOptionTile(
-                    title: album.name,
-                    count: widget.countMatcher(album.path, _draftDateFilter),
-                    selected: _draftAlbumPath == album.path,
-                    onTap: () => setState(() => _draftAlbumPath = album.path),
+                    title: album.isOnSdCard ? '${album.name} (SD)' : album.name,
+                    count: widget.countMatcher({album.path}, _draftDateFilter),
+                    selected: isChecked,
+                    onTap: () {
+                      setState(() {
+                        if (isChecked) {
+                          _draftAlbumPaths.remove(album.path);
+                        } else {
+                          _draftAlbumPaths.add(album.path);
+                        }
+                      });
+                    },
                   );
                 } else {
                   final dateOpt = dateOptions[idx];
                   return _FilterOptionTile(
                     title: dateOpt.label,
-                    count: widget.countMatcher(_draftAlbumPath, dateOpt),
+                    count:
+                        widget.countMatcher(_normalizedSelection, dateOpt),
                     selected: _draftDateFilter == dateOpt,
                     onTap: () => setState(() => _draftDateFilter = dateOpt),
                   );
@@ -2234,17 +3011,25 @@ class _FilterBottomSheetState extends State<_FilterBottomSheet> {
             height: 52,
             child: ElevatedButton(
               style: ElevatedButton.styleFrom(
-                backgroundColor: SortioColors.yellow,
-                foregroundColor: SortioColors.black,
+                backgroundColor:
+                    hasMatches ? SortioColors.yellow : const Color(0xFF262629),
+                foregroundColor:
+                    hasMatches ? SortioColors.black : SortioColors.textMuted,
+                disabledBackgroundColor: const Color(0xFF262629),
+                disabledForegroundColor: SortioColors.textMuted,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(14),
                 ),
               ),
-              onPressed: () => widget.onApply(_draftAlbumPath, _draftDateFilter),
+              onPressed: hasMatches
+                  ? () => widget.onApply(_normalizedSelection, _draftDateFilter)
+                  : null,
               child: Text(
-                matchingCount == 1
-                    ? 'Show 1 item'
-                    : 'Show $matchingCount items',
+                !hasMatches
+                    ? 'No unsorted media match'
+                    : (matchingCount == 1
+                        ? 'Show 1 item'
+                        : 'Show $matchingCount items'),
                 style: const TextStyle(
                   fontSize: 15.5,
                   fontWeight: FontWeight.bold,
@@ -2348,7 +3133,7 @@ class _FilterOptionTile extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
         decoration: BoxDecoration(
-          color: selected ? const Color(0xFF262629) : SortioColors.card,
+          color: selected ? const Color(0xFF1F1D14) : SortioColors.card,
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: selected ? const Color(0x66FFD600) : Colors.transparent,
@@ -2387,10 +3172,13 @@ class _FilterOptionTile extends StatelessWidget {
             const SizedBox(width: 12),
             Text(
               '$count',
-              style: const TextStyle(
-                color: SortioColors.textSecondary,
+              style: TextStyle(
+                color: selected
+                    ? SortioColors.yellow
+                    : SortioColors.textSecondary,
                 fontSize: 14,
-                fontFeatures: [FontFeature.tabularFigures()],
+                fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
           ],
@@ -2606,7 +3394,9 @@ class _AlbumSettingsSheetState extends State<_AlbumSettingsSheet> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              album.name,
+                              album.isOnSdCard
+                                  ? '${album.name} (SD)'
+                                  : album.name,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
