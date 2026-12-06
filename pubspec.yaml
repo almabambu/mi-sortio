@@ -1,5 +1,5 @@
 name: sortio
-description: Organizador rápido de fotos y videos en carpetas reales del dispositivo.
+description: Organizador rápido de fotos y videos en carpetas reales del dispositivo y tarjeta SD.
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -15,6 +15,9 @@ dependencies:
   shared_preferences: ^2.3.3
   share_plus: ^10.1.3
   path_provider: ^2.1.5
+  media_scanner: ^2.2.1
+  get_thumbnail_video: ^0.7.3
+  photo_manager: ^3.6.0
 
 dev_dependencies:
   flutter_test:
