@@ -15,9 +15,13 @@ jobs:
         with:
           channel: 'stable'
 
-      - name: Generar estructura Flutter y permisos Android
+      - name: Respaldar codigo y crear Android
         run: |
+          cp lib/main.dart main_backup.dart || true
+          cp pubspec.yaml pubspec_backup.yaml || true
           flutter create . --project-name mi_sortio --platforms android
+          mv -f main_backup.dart lib/main.dart || true
+          mv -f pubspec_backup.yaml pubspec.yaml || true
           sed -i 's/<application/<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"\/><uses-permission android:name="android.permission.READ_MEDIA_IMAGES"\/><uses-permission android:name="android.permission.READ_MEDIA_VIDEO"\/><uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"\/><uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"\/><application android:requestLegacyExternalStorage="true"/g' android/app/src/main/AndroidManifest.xml
 
       - name: Instalar paquetes y compilar APK
